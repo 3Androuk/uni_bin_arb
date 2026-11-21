@@ -102,6 +102,32 @@ class OptimizationResult:
 
 
 @dataclass(frozen=True)
+class ExecutionRecheck:
+    """Fresh fixed-size reprice taken immediately after an opportunity decision."""
+
+    decision_at: datetime
+    evaluated_at: datetime
+    latency_ms: int
+    block_number: Optional[int]
+    market_age_ms: Optional[int]
+    binance_best_bid: Optional[Decimal]
+    binance_best_ask: Optional[Decimal]
+    uniswap_price: Optional[Decimal]
+    stale: bool
+    candidate: Optional[Candidate]
+    error: Optional[str] = None
+
+    @property
+    def profitable(self) -> bool:
+        return bool(
+            self.candidate
+            and self.candidate.feasible
+            and self.candidate.net_profit_usdc > 0
+            and not self.stale
+        )
+
+
+@dataclass(frozen=True)
 class PoolState:
     block_number: int
     observed_at: datetime

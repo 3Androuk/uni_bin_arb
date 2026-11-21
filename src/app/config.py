@@ -88,9 +88,10 @@ class StrategyConfig:
 @dataclass(frozen=True)
 class MonitorConfig:
     database_path: str = "data/observations.sqlite3"
-    poll_interval_seconds: float = 5.0
+    poll_interval_seconds: float = 1.0
     max_market_age_seconds: float = 20.0
-    latency_delays_ms: List[int] = field(default_factory=lambda: [0, 1000, 5000])
+    latency_delays_ms: List[int] = field(default_factory=lambda: [1000, 5000, 12000])
+    immediate_recheck_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -158,6 +159,12 @@ def load_config(path: str) -> AppConfig:
         raise ValueError("strategy.refinement_steps must be at least 3")
     if strategy.refinement_rounds < 0:
         raise ValueError("strategy.refinement_rounds cannot be negative")
+    if monitor.poll_interval_seconds <= 0:
+        raise ValueError("monitor.poll_interval_seconds must be positive")
+    if monitor.max_market_age_seconds <= 0:
+        raise ValueError("monitor.max_market_age_seconds must be positive")
+    if any(delay < 0 for delay in monitor.latency_delays_ms):
+        raise ValueError("monitor.latency_delays_ms cannot contain negative values")
 
     db_path = Path(monitor.database_path)
     if not db_path.is_absolute():
@@ -166,6 +173,7 @@ def load_config(path: str) -> AppConfig:
             poll_interval_seconds=monitor.poll_interval_seconds,
             max_market_age_seconds=monitor.max_market_age_seconds,
             latency_delays_ms=monitor.latency_delays_ms,
+            immediate_recheck_enabled=monitor.immediate_recheck_enabled,
         )
 
     return AppConfig(

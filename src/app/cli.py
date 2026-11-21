@@ -30,9 +30,9 @@ def _runtime(config_path):
 
 
 def _print_sample(sample):
-    observation_id, pool, book, result, stale = sample
+    observation_id, pool, book, result, stale, recheck = sample
     best = result.best
-    print(json.dumps({
+    output = {
         "observation_id": observation_id,
         "block_number": pool.block_number,
         "uniswap_price_usdc": str(pool.price_usdc_per_weth),
@@ -43,7 +43,24 @@ def _print_sample(sample):
         "quantity_eth": str(best.quantity_eth),
         "estimated_profit_usdc": str(best.net_profit_usdc),
         "profit_bps": str(best.profit_bps),
-    }, indent=2))
+    }
+    if recheck is not None:
+        candidate = recheck.candidate
+        output["execution_recheck"] = {
+            "latency_ms": recheck.latency_ms,
+            "block_number": recheck.block_number,
+            "stale": recheck.stale,
+            "survived": recheck.profitable,
+            "rechecked_profit_usdc": (
+                str(candidate.net_profit_usdc) if candidate is not None else None
+            ),
+            "profit_change_usdc": (
+                str(candidate.net_profit_usdc - best.net_profit_usdc)
+                if candidate is not None else None
+            ),
+            "error": recheck.error,
+        }
+    print(json.dumps(output, indent=2))
 
 
 def cmd_init(args):
@@ -87,13 +104,16 @@ def cmd_paper(args):
         monitor = MarketMonitor(config, binance, uniswap, optimizer, store)
         for sample in monitor.run(args.iterations):
             _print_sample(sample)
-            observation_id, _pool, _book, result, stale = sample
-            if stale or not result.should_trade:
+            observation_id, _pool, _book, result, stale, recheck = sample
+            if stale or not result.should_trade or recheck is None:
                 continue
-            portfolio.apply(result.best)
+            execution_candidate = recheck.candidate
+            if recheck.stale or execution_candidate is None or not execution_candidate.feasible:
+                continue
+            portfolio.apply(execution_candidate)
             inventory = asdict(portfolio.inventory)
             trade_id = store.record_paper_trade(
-                session_id, observation_id, result.best,
+                session_id, observation_id, execution_candidate,
                 portfolio.realized_pnl_usdc, inventory,
             )
             trades += 1
@@ -101,9 +121,11 @@ def cmd_paper(args):
                 "event": "paper_fill",
                 "paper_trade_id": trade_id,
                 "session_id": session_id,
-                "direction": result.best.direction.value,
-                "quantity_eth": str(result.best.quantity_eth),
-                "estimated_profit_usdc": str(result.best.net_profit_usdc),
+                "direction": execution_candidate.direction.value,
+                "quantity_eth": str(execution_candidate.quantity_eth),
+                "discovery_profit_usdc": str(result.best.net_profit_usdc),
+                "execution_recheck_profit_usdc": str(execution_candidate.net_profit_usdc),
+                "execution_recheck_latency_ms": recheck.latency_ms,
                 "cumulative_pnl_usdc": str(portfolio.realized_pnl_usdc),
                 "inventory": inventory,
             }, default=str, indent=2))

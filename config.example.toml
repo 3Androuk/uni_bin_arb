@@ -54,9 +54,10 @@ binance_weth = "50"
 
 [monitor]
 database_path = "data/observations.sqlite3"
-poll_interval_seconds = 5
+poll_interval_seconds = 1
 max_market_age_seconds = 20
-latency_delays_ms = [0, 1000, 5000, 12000]
+latency_delays_ms = [1000, 5000, 12000]
+immediate_recheck_enabled = true
 
 [pending]
 enabled = false

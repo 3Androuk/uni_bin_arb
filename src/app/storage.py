@@ -5,7 +5,10 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-from .models import Candidate, OptimizationResult, OrderBook, PendingScenario, PendingSwap, PoolState
+from .models import (
+    Candidate, ExecutionRecheck, OptimizationResult, OrderBook, PendingScenario,
+    PendingSwap, PoolState,
+)
 
 
 def _json_default(value):
@@ -75,6 +78,34 @@ CREATE TABLE IF NOT EXISTS latency_evaluations (
   survived INTEGER NOT NULL,
   error TEXT
 );
+CREATE TABLE IF NOT EXISTS execution_rechecks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  discovery_observation_id INTEGER NOT NULL REFERENCES observations(id),
+  decision_at TEXT NOT NULL,
+  evaluated_at TEXT NOT NULL,
+  latency_ms INTEGER NOT NULL,
+  direction TEXT NOT NULL,
+  quantity_eth TEXT NOT NULL,
+  discovery_profit_usdc TEXT NOT NULL,
+  discovery_profit_bps TEXT NOT NULL,
+  rechecked_block_number INTEGER,
+  rechecked_market_age_ms INTEGER,
+  rechecked_binance_best_bid TEXT,
+  rechecked_binance_best_ask TEXT,
+  rechecked_uniswap_price TEXT,
+  gross_buy_usdc TEXT,
+  gross_sell_usdc TEXT,
+  exchange_fee_usdc TEXT,
+  gas_cost_usdc TEXT,
+  gas_cost_eth TEXT,
+  rebalancing_cost_usdc TEXT,
+  rechecked_profit_usdc TEXT,
+  rechecked_profit_bps TEXT,
+  feasible INTEGER NOT NULL,
+  profitable INTEGER NOT NULL,
+  stale INTEGER NOT NULL,
+  error TEXT
+);
 CREATE TABLE IF NOT EXISTS paper_trades (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id TEXT NOT NULL,
@@ -110,6 +141,7 @@ CREATE TABLE IF NOT EXISTS pending_scenarios (
 );
 CREATE INDEX IF NOT EXISTS idx_candidates_observation ON candidates(observation_id);
 CREATE INDEX IF NOT EXISTS idx_signals_due ON paper_signals(status, due_at);
+CREATE INDEX IF NOT EXISTS idx_execution_rechecks_observation ON execution_rechecks(discovery_observation_id);
 CREATE INDEX IF NOT EXISTS idx_paper_trades_session ON paper_trades(session_id, id);
 """
 
@@ -198,6 +230,41 @@ class ResearchStore:
         self.connection.execute("UPDATE paper_signals SET status='evaluated' WHERE id=?", (signal["id"],))
         self.connection.commit()
 
+    def record_execution_recheck(self, observation_id: int, discovery: Candidate,
+                                 recheck: ExecutionRecheck) -> int:
+        candidate = recheck.candidate
+
+        def value(name):
+            return str(getattr(candidate, name)) if candidate is not None else None
+
+        cursor = self.connection.execute(
+            """INSERT INTO execution_rechecks (
+              discovery_observation_id, decision_at, evaluated_at, latency_ms,
+              direction, quantity_eth, discovery_profit_usdc, discovery_profit_bps,
+              rechecked_block_number, rechecked_market_age_ms,
+              rechecked_binance_best_bid, rechecked_binance_best_ask, rechecked_uniswap_price,
+              gross_buy_usdc, gross_sell_usdc, exchange_fee_usdc, gas_cost_usdc,
+              gas_cost_eth, rebalancing_cost_usdc, rechecked_profit_usdc,
+              rechecked_profit_bps, feasible, profitable, stale, error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                observation_id, recheck.decision_at.isoformat(), recheck.evaluated_at.isoformat(),
+                recheck.latency_ms, discovery.direction.value, str(discovery.quantity_eth),
+                str(discovery.net_profit_usdc), str(discovery.profit_bps),
+                recheck.block_number, recheck.market_age_ms,
+                str(recheck.binance_best_bid) if recheck.binance_best_bid is not None else None,
+                str(recheck.binance_best_ask) if recheck.binance_best_ask is not None else None,
+                str(recheck.uniswap_price) if recheck.uniswap_price is not None else None,
+                value("gross_buy_usdc"), value("gross_sell_usdc"),
+                value("exchange_fee_usdc"), value("gas_cost_usdc"), value("gas_cost_eth"),
+                value("rebalancing_cost_usdc"), value("net_profit_usdc"), value("profit_bps"),
+                int(bool(candidate and candidate.feasible)), int(recheck.profitable),
+                int(recheck.stale), recheck.error,
+            ),
+        )
+        self.connection.commit()
+        return int(cursor.lastrowid)
+
     def record_paper_trade(self, session_id: str, observation_id: int,
                            candidate: Candidate, cumulative_pnl: Decimal,
                            inventory: Dict[str, Any]) -> int:
@@ -250,6 +317,10 @@ class ResearchStore:
             "paper_signals": scalar("SELECT COUNT(*) FROM paper_signals"),
             "paper_trades": scalar("SELECT COUNT(*) FROM paper_trades"),
             "latency_evaluations": scalar("SELECT COUNT(*) FROM latency_evaluations"),
+            "execution_rechecks": scalar("SELECT COUNT(*) FROM execution_rechecks"),
+            "profitable_execution_rechecks": scalar(
+                "SELECT COUNT(*) FROM execution_rechecks WHERE profitable=1"
+            ),
             "pending_transactions": scalar("SELECT COUNT(*) FROM pending_transactions"),
             "pending_scenarios": scalar("SELECT COUNT(*) FROM pending_scenarios"),
         }

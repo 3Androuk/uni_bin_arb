@@ -25,6 +25,7 @@ The objective is measurement and falsifiable research, not a production trading 
 - EIP-1559 gas estimates using current base/priority fees, QuoterV2 gas, a configurable multiplier and router overhead.
 - Venue inventories, native ETH gas balance, minimum profit, profit-bps and explicit rebalancing assumptions.
 - A persistent SQLite monitor that stores all observations and all candidates, including no-trade periods.
+- A fixed-size execution recheck: after a positive discovery, both markets are fetched again immediately and the chosen direction and ETH quantity are repriced without re-optimizing.
 - Latency paper evaluation: selected candidates are repriced after configured delays and recorded as survived/failed opportunities.
 - Alchemy pending-transaction collection for configured router addresses, direct SwapRouter decoding and Universal Router V3 command/path decoding.
 - Conditional pending-swap scenarios using a local, single-active-liquidity-range V3 model with limitations attached to every result.
@@ -94,9 +95,11 @@ The CEX model conservatively charges the taker commission in quote currency. Acc
 
 Inventory constraints assume pre-positioned assets so the two legs can be evaluated without waiting for a cross-venue transfer. Rebalancing is represented as a cost, not as an implemented transfer. Paper fills are marks, not executions.
 
-The `paper` command starts from the configured inventories, applies every fresh selected candidate as an immediate hypothetical fill, updates both venue balances and native gas inventory, and stores the result. Each invocation starts a new in-memory portfolio session; the trades remain available in SQLite under their session ID.
+The `paper` command starts from the configured inventories. When discovery finds a positive candidate, it applies the **execution-rechecked** candidate at the original fixed ETH size, including a negative rechecked P&L if the opportunity disappeared before the refresh completed. It then updates both venue balances and native gas inventory and stores the result. Each invocation starts a new in-memory portfolio session; the trades remain available in SQLite under their session ID.
 
-The supplied configuration polls every five seconds, requests 100 Binance depth levels, and requires at least $0.10 estimated net profit. The separate basis-point threshold is disabled, so `$0.10` is the effective profit floor at every size.
+The supplied configuration starts a discovery cycle every second, requests 100 Binance depth levels, and requires at least $0.10 estimated net profit. If discovery and optimization take longer than one second, the next cycle starts immediately after the current cycle rather than overlapping it. The separate basis-point threshold is disabled, so `$0.10` is the effective discovery threshold at every size.
+
+For a positive discovery, the immediate execution recheck performs a fresh Binance depth request, reads the latest configured Ethereum block and Uniswap pool state, and asks QuoterV2 to price the already-selected quantity again. Its measured latency covers this second market refresh and fixed-size quote. The second pass does **not** choose a new optimum: that would introduce hindsight and would not simulate acting on the original decision.
 
 The default quantity search range is 0.05–10 ETH. Change `min_quantity_eth` and `max_quantity_eth` in `config.toml` if a different inventory range is required.
 
@@ -107,6 +110,7 @@ The SQLite database contains:
 - `observations`: timestamps, block, pool price, best CEX prices, freshness and fee;
 - `candidates`: every direction/quantity and its itemized P&L;
 - `paper_signals` and `latency_evaluations`: original vs delayed marks;
+- `execution_rechecks`: discovery P&L, fixed ETH size, second market snapshot, measured refresh latency and rechecked P&L;
 - `paper_trades`: simulated fills, cumulative session P&L and post-fill inventories;
 - `pending_transactions`: raw and decoded provider-visible transactions;
 - `pending_scenarios`: counterfactual prices, decisions and limitations.
@@ -130,7 +134,7 @@ jupyter lab
 
 ## Latency limitations and required expansion
 
-The present latency evaluation is an initial observation-based approximation, not a complete execution-latency model. A selected opportunity is repriced at the first monitor observation after each configured delay. With the default five-second polling interval, short requested horizons can therefore be measured several seconds late. The stored result indicates whether a comparable quote was still profitable, but it does not prove that both legs could have been submitted and filled at those prices.
+The immediate recheck now measures the time required to refresh both markets and reprice the fixed selected quantity after a positive decision. Separately, configured delayed signals are repriced at the first later monitor observation after each requested delay. With one-second polling, those delayed horizons still have observation-level timing error and can be measured late. Neither result proves that both legs could have been submitted and filled at the quoted prices.
 
 **A substantial latency expansion is still necessary before the paper results can be treated as execution-realistic.** At minimum, future work should add:
 
