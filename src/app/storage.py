@@ -3,7 +3,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from .models import (
     Candidate, ExecutionRecheck, OptimizationResult, OrderBook, PendingScenario,
@@ -19,6 +19,14 @@ def _json_default(value):
     if hasattr(value, "value"):
         return value.value
     raise TypeError("cannot serialize {}".format(type(value).__name__))
+
+
+def _rpc_int(value) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    return int(str(value), 0)
 
 
 SCHEMA = """
@@ -139,10 +147,66 @@ CREATE TABLE IF NOT EXISTS pending_scenarios (
   limitations_json TEXT NOT NULL,
   candidate_json TEXT
 );
+CREATE TABLE IF NOT EXISTS pending_outcomes (
+  tx_hash TEXT PRIMARY KEY,
+  sender TEXT,
+  nonce INTEGER,
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  status TEXT NOT NULL,
+  replaced_by_hash TEXT,
+  included_block INTEGER,
+  transaction_index INTEGER,
+  included_at TEXT,
+  inclusion_delay_ms INTEGER,
+  receipt_status INTEGER,
+  effective_gas_price_wei TEXT,
+  error TEXT
+);
+CREATE TABLE IF NOT EXISTS pool_swap_events (
+  tx_hash TEXT NOT NULL,
+  log_index INTEGER NOT NULL,
+  block_number INTEGER NOT NULL,
+  transaction_index INTEGER NOT NULL,
+  block_timestamp TEXT NOT NULL,
+  sender TEXT NOT NULL,
+  recipient TEXT NOT NULL,
+  amount0_raw TEXT NOT NULL,
+  amount1_raw TEXT NOT NULL,
+  sqrt_price_x96 TEXT NOT NULL,
+  liquidity TEXT NOT NULL,
+  tick INTEGER NOT NULL,
+  PRIMARY KEY (tx_hash, log_index)
+);
+CREATE TABLE IF NOT EXISTS mev_ordering_scenarios (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scenario_group TEXT NOT NULL,
+  trigger_tx_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  ordering_index INTEGER NOT NULL,
+  ordering_json TEXT NOT NULL,
+  baseline_price TEXT NOT NULL,
+  conditional_price TEXT,
+  price_change_bps TEXT,
+  valid INTEGER NOT NULL,
+  reason TEXT,
+  candidate_json TEXT,
+  net_profit_usdc TEXT,
+  limitations_json TEXT NOT NULL,
+  UNIQUE (scenario_group, ordering_index)
+);
+CREATE TABLE IF NOT EXISTS research_state (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_candidates_observation ON candidates(observation_id);
 CREATE INDEX IF NOT EXISTS idx_signals_due ON paper_signals(status, due_at);
 CREATE INDEX IF NOT EXISTS idx_execution_rechecks_observation ON execution_rechecks(discovery_observation_id);
 CREATE INDEX IF NOT EXISTS idx_paper_trades_session ON paper_trades(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_pending_outcomes_status ON pending_outcomes(status, first_seen_at);
+CREATE INDEX IF NOT EXISTS idx_pending_outcomes_sender_nonce ON pending_outcomes(sender, nonce, status);
+CREATE INDEX IF NOT EXISTS idx_pool_swap_events_block_order ON pool_swap_events(block_number, transaction_index, log_index);
+CREATE INDEX IF NOT EXISTS idx_mev_ordering_trigger ON mev_ordering_scenarios(trigger_tx_hash, created_at);
 """
 
 
@@ -292,6 +356,144 @@ class ResearchStore:
              int(bool(swaps)), json.dumps([swap.__dict__ for swap in swaps], default=_json_default),
              json.dumps(tx, default=_json_default), error),
         )
+        sender = (tx.get("from") or "").lower() or None
+        nonce = _rpc_int(tx.get("nonce"))
+        if sender is not None and nonce is not None:
+            self.connection.execute(
+                """UPDATE pending_outcomes
+                   SET status='replaced', replaced_by_hash=?, last_seen_at=?
+                   WHERE sender=? AND nonce=? AND status='pending' AND tx_hash<>?""",
+                (tx_hash, observed_at.isoformat(), sender, nonce, tx_hash),
+            )
+        self.connection.execute(
+            """INSERT INTO pending_outcomes (
+                 tx_hash, sender, nonce, first_seen_at, last_seen_at, status, error
+               ) VALUES (?, ?, ?, ?, ?, 'pending', ?)
+               ON CONFLICT(tx_hash) DO UPDATE SET
+                 last_seen_at=excluded.last_seen_at,
+                 status=CASE
+                   WHEN pending_outcomes.status IN ('included', 'reverted')
+                     THEN pending_outcomes.status
+                   ELSE 'pending'
+                 END,
+                 replaced_by_hash=CASE
+                   WHEN pending_outcomes.status IN ('included', 'reverted')
+                     THEN pending_outcomes.replaced_by_hash
+                   ELSE NULL
+                 END,
+                 error=COALESCE(excluded.error, pending_outcomes.error)""",
+            (tx_hash, sender, nonce, observed_at.isoformat(), observed_at.isoformat(), error),
+        )
+        self.connection.commit()
+
+    def active_pending_hashes(self, replaced_since: Optional[datetime] = None) -> List[str]:
+        if replaced_since is not None:
+            return [row[0] for row in self.connection.execute(
+                """SELECT tx_hash FROM pending_outcomes
+                   WHERE status='pending' OR (status='replaced' AND last_seen_at >= ?)""",
+                (replaced_since.isoformat(),),
+            )]
+        return [row[0] for row in self.connection.execute(
+            "SELECT tx_hash FROM pending_outcomes WHERE status='pending'"
+        )]
+
+    def mark_pending_included(self, tx_hash: str, block_number: int,
+                              transaction_index: int, included_at: datetime,
+                              receipt_status: Optional[int],
+                              effective_gas_price_wei: Optional[int]) -> None:
+        row = self.connection.execute(
+            "SELECT first_seen_at, sender, nonce FROM pending_outcomes WHERE tx_hash=?", (tx_hash,)
+        ).fetchone()
+        if row is None:
+            return
+        first_seen = datetime.fromisoformat(row["first_seen_at"])
+        delay_ms = max(0, int((included_at - first_seen).total_seconds() * 1000))
+        status = "included" if receipt_status in (None, 1) else "reverted"
+        self.connection.execute(
+            """UPDATE pending_outcomes SET
+                 status=?, included_block=?, transaction_index=?, included_at=?,
+                 inclusion_delay_ms=?, receipt_status=?, effective_gas_price_wei=?
+               WHERE tx_hash=?""",
+            (status, block_number, transaction_index, included_at.isoformat(), delay_ms,
+             receipt_status, str(effective_gas_price_wei)
+             if effective_gas_price_wei is not None else None, tx_hash),
+        )
+        if row["sender"] is not None and row["nonce"] is not None:
+            self.connection.execute(
+                """UPDATE pending_outcomes
+                   SET status='replaced', replaced_by_hash=?
+                   WHERE sender=? AND nonce=? AND tx_hash<>?
+                     AND status IN ('pending', 'replaced', 'expired_unseen')""",
+                (tx_hash, row["sender"], row["nonce"], tx_hash),
+            )
+        self.connection.commit()
+
+    def expire_pending(self, now: datetime, expiry_seconds: float) -> int:
+        cutoff = now - timedelta(seconds=float(expiry_seconds))
+        cursor = self.connection.execute(
+            """UPDATE pending_outcomes SET status='expired_unseen'
+               WHERE status='pending' AND last_seen_at < ?""",
+            (cutoff.isoformat(),),
+        )
+        self.connection.commit()
+        return int(cursor.rowcount)
+
+    def record_pool_swap_events(self, events: Sequence[Dict[str, Any]]) -> None:
+        for event in events:
+            self.connection.execute(
+                """INSERT OR IGNORE INTO pool_swap_events (
+                  tx_hash, log_index, block_number, transaction_index, block_timestamp,
+                  sender, recipient, amount0_raw, amount1_raw, sqrt_price_x96, liquidity, tick
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    event["tx_hash"], event["log_index"], event["block_number"],
+                    event["transaction_index"], event["block_timestamp"].isoformat(),
+                    event["sender"], event["recipient"], str(event["amount0_raw"]),
+                    str(event["amount1_raw"]), str(event["sqrt_price_x96"]),
+                    str(event["liquidity"]), event["tick"],
+                ),
+            )
+        self.connection.commit()
+
+    def record_ordering_scenario(self, scenario_group: str, trigger_tx_hash: str,
+                                 ordering_index: int, ordering: Sequence[str],
+                                 baseline_price: Decimal,
+                                 conditional_price: Optional[Decimal],
+                                 candidate: Optional[Candidate], valid: bool,
+                                 reason: Optional[str], limitations: Sequence[str]) -> None:
+        price_change = None
+        if conditional_price is not None and baseline_price:
+            price_change = (conditional_price / baseline_price - Decimal("1")) * Decimal("10000")
+        self.connection.execute(
+            """INSERT OR REPLACE INTO mev_ordering_scenarios (
+              scenario_group, trigger_tx_hash, created_at, ordering_index, ordering_json,
+              baseline_price, conditional_price, price_change_bps, valid, reason,
+              candidate_json, net_profit_usdc, limitations_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                scenario_group, trigger_tx_hash, datetime.now(timezone.utc).isoformat(),
+                ordering_index, json.dumps(list(ordering)), str(baseline_price),
+                str(conditional_price) if conditional_price is not None else None,
+                str(price_change) if price_change is not None else None, int(valid), reason,
+                json.dumps(candidate.to_dict(), default=_json_default) if candidate else None,
+                str(candidate.net_profit_usdc) if candidate else None,
+                json.dumps(list(limitations)),
+            ),
+        )
+        self.connection.commit()
+
+    def get_state(self, key: str) -> Optional[str]:
+        row = self.connection.execute(
+            "SELECT value FROM research_state WHERE key=?", (key,)
+        ).fetchone()
+        return row[0] if row else None
+
+    def set_state(self, key: str, value: Any) -> None:
+        self.connection.execute(
+            """INSERT INTO research_state (key, value) VALUES (?, ?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+            (key, str(value)),
+        )
         self.connection.commit()
 
     def record_scenario(self, scenario: PendingScenario) -> None:
@@ -323,5 +525,22 @@ class ResearchStore:
             ),
             "pending_transactions": scalar("SELECT COUNT(*) FROM pending_transactions"),
             "pending_scenarios": scalar("SELECT COUNT(*) FROM pending_scenarios"),
+            "pending_included": scalar(
+                "SELECT COUNT(*) FROM pending_outcomes WHERE status='included'"
+            ),
+            "pending_replaced": scalar(
+                "SELECT COUNT(*) FROM pending_outcomes WHERE status='replaced'"
+            ),
+            "pending_reverted": scalar(
+                "SELECT COUNT(*) FROM pending_outcomes WHERE status='reverted'"
+            ),
+            "pending_active": scalar(
+                "SELECT COUNT(*) FROM pending_outcomes WHERE status='pending'"
+            ),
+            "pending_expired_unseen": scalar(
+                "SELECT COUNT(*) FROM pending_outcomes WHERE status='expired_unseen'"
+            ),
+            "pool_swap_events": scalar("SELECT COUNT(*) FROM pool_swap_events"),
+            "mev_ordering_scenarios": scalar("SELECT COUNT(*) FROM mev_ordering_scenarios"),
         }
 

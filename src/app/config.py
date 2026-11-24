@@ -103,6 +103,18 @@ class PendingConfig:
 
 
 @dataclass(frozen=True)
+class MevConfig:
+    enabled: bool = True
+    track_mined_outcomes: bool = True
+    simulate_orderings: bool = True
+    ordering_window_seconds: float = 30.0
+    max_ordering_transactions: int = 4
+    max_orderings: int = 24
+    block_poll_interval_seconds: float = 1.0
+    pending_expiry_seconds: float = 180.0
+
+
+@dataclass(frozen=True)
 class AppConfig:
     ethereum: EthereumConfig
     uniswap: UniswapConfig
@@ -112,6 +124,7 @@ class AppConfig:
     inventory: Inventory
     monitor: MonitorConfig
     pending: PendingConfig
+    mev: MevConfig
     project_root: Path
 
 
@@ -143,6 +156,7 @@ def load_config(path: str) -> AppConfig:
     ]))
     inventory_values = _decimal_fields(raw["inventory"], list(raw["inventory"].keys()))
     pending = PendingConfig(**_decimal_fields(raw.get("pending", {}), ["max_scenario_notional_usdc"]))
+    mev = MevConfig(**raw.get("mev", {}))
     monitor = MonitorConfig(**raw.get("monitor", {}))
 
     if strategy.min_quantity_eth <= 0 or strategy.max_quantity_eth < strategy.min_quantity_eth:
@@ -165,6 +179,12 @@ def load_config(path: str) -> AppConfig:
         raise ValueError("monitor.max_market_age_seconds must be positive")
     if any(delay < 0 for delay in monitor.latency_delays_ms):
         raise ValueError("monitor.latency_delays_ms cannot contain negative values")
+    if mev.ordering_window_seconds <= 0 or mev.block_poll_interval_seconds <= 0:
+        raise ValueError("MEV timing values must be positive")
+    if mev.max_ordering_transactions < 1 or mev.max_orderings < 1:
+        raise ValueError("MEV ordering limits must be positive")
+    if mev.pending_expiry_seconds <= 0:
+        raise ValueError("mev.pending_expiry_seconds must be positive")
 
     db_path = Path(monitor.database_path)
     if not db_path.is_absolute():
@@ -185,5 +205,6 @@ def load_config(path: str) -> AppConfig:
         inventory=Inventory(**inventory_values),
         monitor=monitor,
         pending=pending,
+        mev=mev,
         project_root=config_path.parent,
     )

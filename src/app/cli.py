@@ -13,6 +13,7 @@ from ..data.binance import BinanceReadOnlyClient
 from ..data.uniswap import UniswapV3ReadOnlyClient
 from ..arb.gas import DynamicGasModel
 from .monitor import MarketMonitor
+from .mev import MinedBlockOutcomeTracker, PendingOrderingAnalyzer
 from ..arb.optimizer import BidirectionalOptimizer, build_quantity_grid
 from .pending import AlchemyPendingCollector, PendingScenarioSimulator, PendingTransactionDecoder
 from .paper import PaperPortfolio
@@ -162,30 +163,50 @@ def cmd_pending(args):
         config.strategy.quantity_steps, config.strategy.grid,
     )
     simulator = PendingScenarioSimulator(config, gas)
+    ordering_analyzer = (
+        PendingOrderingAnalyzer(config, gas, store)
+        if config.mev.enabled and config.mev.simulate_orderings else None
+    )
 
-    def process(_tx, swaps):
-        if not config.pending.simulate_matching_swaps:
+    def process(tx, swaps):
+        if not config.pending.simulate_matching_swaps and ordering_analyzer is None:
             return
         book = binance.get_order_book()
         fee = binance.get_taker_fee_rate()
         pool = uniswap.get_pool_state()
-        for swap in swaps:
-            scenario = simulator.simulate(swap, pool, book, fee, quantities)
-            store.record_scenario(scenario)
-            print(json.dumps({
-                "tx_hash": scenario.tx_hash, "valid": scenario.valid,
-                "baseline_price": str(scenario.baseline_price),
-                "conditional_price": str(scenario.conditional_price),
-                "price_change_bps": str(scenario.price_change_bps),
-                "reason": scenario.reason,
-            }))
+        if config.pending.simulate_matching_swaps:
+            for swap in swaps:
+                scenario = simulator.simulate(swap, pool, book, fee, quantities)
+                store.record_scenario(scenario)
+                print(json.dumps({
+                    "event": "pending_single_swap_scenario",
+                    "tx_hash": scenario.tx_hash, "valid": scenario.valid,
+                    "baseline_price": str(scenario.baseline_price),
+                    "conditional_price": str(scenario.conditional_price),
+                    "price_change_bps": str(scenario.price_change_bps),
+                    "reason": scenario.reason,
+                }))
+        if ordering_analyzer is not None:
+            analysis = ordering_analyzer.analyze(
+                tx, swaps, pool, book, fee, quantities
+            )
+            if analysis is not None:
+                print(json.dumps({"event": "mev_ordering_analysis", **analysis}))
 
     collector = AlchemyPendingCollector(
         config.ethereum.ws_url, config.pending.router_addresses,
         PendingTransactionDecoder(), store, process,
     )
+
+    async def run_pending_research():
+        tasks = [asyncio.create_task(collector.run())]
+        if config.mev.enabled and config.mev.track_mined_outcomes:
+            tracker = MinedBlockOutcomeTracker(uniswap, store, config.mev)
+            tasks.append(asyncio.create_task(tracker.run()))
+        await asyncio.gather(*tasks)
+
     try:
-        asyncio.run(collector.run())
+        asyncio.run(run_pending_research())
     finally:
         store.close()
 

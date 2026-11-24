@@ -29,6 +29,7 @@ The objective is measurement and falsifiable research, not a production trading 
 - Latency paper evaluation: selected candidates are repriced after configured delays and recorded as survived/failed opportunities.
 - Alchemy pending-transaction collection for configured router addresses, direct SwapRouter decoding and Universal Router V3 command/path decoding.
 - Conditional pending-swap scenarios using a local, single-active-liquidity-range V3 model with limitations attached to every result.
+- Read-only MEV research: bounded pending-transaction permutations, replacement detection, mined inclusion/revert outcomes and exact mined Uniswap swap ordering.
 
 The live monitor starts with seven geometrically spaced quantities in each direction, then performs two local refinement rounds around each direction's best result. This normally requires about 26 QuoterV2 calls instead of 60 calls for the former fixed 30-size grid. Set `search_mode = "exhaustive"` to restore the full configured grid for comparison.
 
@@ -114,6 +115,9 @@ The SQLite database contains:
 - `paper_trades`: simulated fills, cumulative session P&L and post-fill inventories;
 - `pending_transactions`: raw and decoded provider-visible transactions;
 - `pending_scenarios`: counterfactual prices, decisions and limitations.
+- `pending_outcomes`: first/last seen times, replacements, mined inclusion position, reverts and inclusion delay;
+- `pool_swap_events`: actual mined Uniswap swaps ordered by block, transaction and log index;
+- `mev_ordering_scenarios`: bounded alternative pending-transaction orders and their conditional arbitrage P&L.
 
 SQLite uses WAL mode so notebooks can read while the monitor writes.
 
@@ -159,6 +163,30 @@ This part is intentionally labelled experimental:
 5. The conditional model assumes the swap stays inside the currently active Uniswap V3 liquidity range. It does not load initialized ticks, run a stateful EVM fork, or execute arbitrary calldata.
 6. A conditional post-swap discrepancy can be removed by builders, searchers or competing arbitrage before any hypothetical strategy can act.
 
+## MEV-aware research mode
+
+The `pending` command runs three read-only activities concurrently when `[mev]` is enabled:
+
+1. It records and decodes provider-visible pending router transactions.
+2. It keeps a short rolling window of matching pool transactions and evaluates bounded alternative transaction orders. Commands inside one Universal Router transaction retain their original order; only whole transactions are permuted.
+3. It follows new blocks, stores every mined `Swap` event for the configured pool in exact `(block, transaction_index, log_index)` order, and labels observed pending transactions as included, reverted, replaced or expired-unseen.
+
+The ordering analysis includes a no-inclusion case, each visible transaction alone and permutations of the buffered transactions up to the configured caps. It reports minimum, median and maximum conditional P&L across valid scenarios. These are sensitivity bounds over **visible** order flow, not probabilities. Private bundles and builder-only transactions become observable only after block publication.
+
+```toml
+[mev]
+enabled = true
+track_mined_outcomes = true
+simulate_orderings = true
+ordering_window_seconds = 30
+max_ordering_transactions = 4
+max_orderings = 24
+block_poll_interval_seconds = 1
+pending_expiry_seconds = 180
+```
+
+The mined outcome tracker is exact about published ordering and receipt status. The pre-block permutation engine remains approximate because it uses the single-active-range V3 model. Research-grade counterfactual execution still requires replaying the parent block and candidate orderings on an archive-backed EVM fork.
+
 For research-grade stateful counterfactuals, replay selected transactions on an archival local EVM fork at a pinned block and enumerate orderings. Even that would remain conditional—not a forecast of builder ordering.
 
 ## Project layout
@@ -177,6 +205,7 @@ src/
     models.py           shared data models
     monitor.py          persistent observations + delayed repricing
     pending.py          collection, decoding and conditional simulation
+    mev.py              ordering scenarios + mined outcome tracking
     storage.py          SQLite research schema
     paper.py            optional hypothetical inventory ledger
 tests/                  offline deterministic tests

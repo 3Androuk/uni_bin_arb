@@ -70,3 +70,13 @@ router_addresses = [
 simulate_matching_swaps = true
 max_scenario_notional_usdc = "1000000"
 
+[mev]
+enabled = true
+track_mined_outcomes = true
+simulate_orderings = true
+ordering_window_seconds = 30
+max_ordering_transactions = 4
+max_orderings = 24
+block_poll_interval_seconds = 1
+pending_expiry_seconds = 180
+
