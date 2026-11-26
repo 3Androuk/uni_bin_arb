@@ -115,6 +115,16 @@ class MevConfig:
 
 
 @dataclass(frozen=True)
+class PaperConfig:
+    placement: str = "late"
+    builder_bid_usdc: Decimal = Decimal("0")
+    max_unwind_loss_usdc: Decimal = Decimal("10")
+    unwind_stress_bps: Decimal = Decimal("5")
+    pending_weight: Decimal = Decimal("0.25")
+    block_timeout_seconds: float = 36.0
+
+
+@dataclass(frozen=True)
 class AppConfig:
     ethereum: EthereumConfig
     uniswap: UniswapConfig
@@ -126,6 +136,7 @@ class AppConfig:
     pending: PendingConfig
     mev: MevConfig
     project_root: Path
+    paper: PaperConfig = field(default_factory=PaperConfig)
 
 
 def _decimal_fields(section: Dict[str, Any], names: List[str]) -> Dict[str, Any]:
@@ -158,6 +169,9 @@ def load_config(path: str) -> AppConfig:
     pending = PendingConfig(**_decimal_fields(raw.get("pending", {}), ["max_scenario_notional_usdc"]))
     mev = MevConfig(**raw.get("mev", {}))
     monitor = MonitorConfig(**raw.get("monitor", {}))
+    paper = PaperConfig(**_decimal_fields(raw.get("paper", {}), [
+        "builder_bid_usdc", "max_unwind_loss_usdc", "unwind_stress_bps", "pending_weight",
+    ]))
 
     if strategy.min_quantity_eth <= 0 or strategy.max_quantity_eth < strategy.min_quantity_eth:
         raise ValueError("invalid strategy quantity range")
@@ -185,6 +199,16 @@ def load_config(path: str) -> AppConfig:
         raise ValueError("MEV ordering limits must be positive")
     if mev.pending_expiry_seconds <= 0:
         raise ValueError("mev.pending_expiry_seconds must be positive")
+    if paper.placement not in ("early", "late", "miss"):
+        raise ValueError("paper.placement must be early, late or miss")
+    if any(not value.is_finite() or value < 0 for value in (
+            paper.builder_bid_usdc, paper.max_unwind_loss_usdc,
+            paper.unwind_stress_bps, paper.pending_weight)):
+        raise ValueError("paper costs, stress and scenario weight must be finite and nonnegative")
+    if paper.pending_weight > 1 or paper.unwind_stress_bps >= 10000:
+        raise ValueError("invalid paper scenario weight or unwind stress")
+    if not 0 < paper.block_timeout_seconds < float("inf"):
+        raise ValueError("paper.block_timeout_seconds must be positive and finite")
 
     db_path = Path(monitor.database_path)
     if not db_path.is_absolute():
@@ -207,4 +231,5 @@ def load_config(path: str) -> AppConfig:
         pending=pending,
         mev=mev,
         project_root=config_path.parent,
+        paper=paper,
     )

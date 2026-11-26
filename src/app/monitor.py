@@ -23,7 +23,7 @@ class MarketMonitor:
             config.strategy.quantity_steps, config.strategy.grid,
         )
 
-    def sample_once(self):
+    def sample_once(self, *, immediate_recheck=True):
         book = self.binance.get_order_book()
         block = self.uniswap.current_block()
         pool = self.uniswap.get_pool_state(block)
@@ -39,7 +39,7 @@ class MarketMonitor:
         # Keep the selected direction and quantity fixed, then refresh both venues
         # before any database work so this measures the earliest practical reprice.
         recheck = None
-        if (result.should_trade and not stale
+        if (immediate_recheck and result.should_trade and not stale
                 and self.config.monitor.immediate_recheck_enabled):
             recheck = self._execution_recheck(result.best, result.evaluated_at, fee_rate)
 

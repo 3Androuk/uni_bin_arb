@@ -26,6 +26,7 @@ The objective is measurement and falsifiable research, not a production trading 
 - Venue inventories, native ETH gas balance, minimum profit, profit-bps and explicit rebalancing assumptions.
 - A persistent SQLite monitor that stores all observations and all candidates, including no-trade periods.
 - A fixed-size execution recheck: after a positive discovery, both markets are fetched again immediately and the chosen direction and ETH quantity are repriced without re-optimizing.
+- Binance-first paper execution with partial fills, next-block Uniswap placement scenarios, a simulated builder payment, and a costed Binance unwind when the DEX leg misses.
 - Latency paper evaluation: selected candidates are repriced after configured delays and recorded as survived/failed opportunities.
 - Alchemy pending-transaction collection for configured router addresses, direct SwapRouter decoding and Universal Router V3 command/path decoding.
 - Conditional pending-swap scenarios using a local, single-active-liquidity-range V3 model with limitations attached to every result.
@@ -61,7 +62,7 @@ python -m src --config config.toml once
 # Poll until interrupted; every sample and candidate goes to SQLite
 python -m src --config config.toml monitor
 
-# Paper trading: simulate fills and update a session inventory ledger
+# Paper trading: simulate Binance entry, next-block Uniswap, and any Binance unwind
 python -m src --config config.toml paper
 
 # A bounded smoke run
@@ -96,8 +97,6 @@ The CEX model conservatively charges the taker commission in quote currency. Acc
 
 Inventory constraints assume pre-positioned assets so the two legs can be evaluated without waiting for a cross-venue transfer. Rebalancing is represented as a cost, not as an implemented transfer. Paper fills are marks, not executions.
 
-The `paper` command starts from the configured inventories. When discovery finds a positive candidate, it applies the **execution-rechecked** candidate at the original fixed ETH size, including a negative rechecked P&L if the opportunity disappeared before the refresh completed. It then updates both venue balances and native gas inventory and stores the result. Each invocation starts a new in-memory portfolio session; the trades remain available in SQLite under their session ID.
-
 The supplied configuration starts a discovery cycle every second, requests 100 Binance depth levels, and requires at least $0.10 estimated net profit. If discovery and optimization take longer than one second, the next cycle starts immediately after the current cycle rather than overlapping it. The separate basis-point threshold is disabled, so `$0.10` is the effective discovery threshold at every size.
 
 For a positive discovery, the immediate execution recheck performs a fresh Binance depth request, reads the latest configured Ethereum block and Uniswap pool state, and asks QuoterV2 to price the already-selected quantity again. Its measured latency covers this second market refresh and fixed-size quote. The second pass does **not** choose a new optimum: that would introduce hindsight and would not simulate acting on the original decision.
@@ -112,7 +111,9 @@ The SQLite database contains:
 - `candidates`: every direction/quantity and its itemized P&L;
 - `paper_signals` and `latency_evaluations`: original vs delayed marks;
 - `execution_rechecks`: discovery P&L, fixed ETH size, second market snapshot, measured refresh latency and rechecked P&L;
-- `paper_trades`: simulated fills, cumulative session P&L and post-fill inventories;
+- `paper_trades`: completed two-venue paper fills, cumulative session P&L and post-fill inventories;
+- `paper_cex_attempts`: Binance entry, pending scenarios used, target block and price limit, assumed placement and bid, early/late quotes, Binance unwind fills, realized P&L, and any still-open ETH exposure;
+- `paper_block_attempts`: legacy data from the previous block-aware paper model, if present;
 - `pending_transactions`: raw and decoded provider-visible transactions;
 - `pending_scenarios`: counterfactual prices, decisions and limitations.
 - `pending_outcomes`: first/last seen times, replacements, mined inclusion position, reverts and inclusion delay;
@@ -120,6 +121,36 @@ The SQLite database contains:
 - `mev_ordering_scenarios`: bounded alternative pending-transaction orders and their conditional arbitrage P&L.
 
 SQLite uses WAL mode so notebooks can read while the monitor writes.
+
+## Binance-first paper execution
+
+The `paper` command compares buying Binance then selling Uniswap with selling Binance then buying Uniswap. It tests the usual ETH sizes and estimates the cost of reversing each Binance leg under an adverse price move. If the decision passes, a second Binance depth snapshot supplies the simulated taker fill. A partial fill locks the smaller quantity. A zero fill leaves the inventory unchanged.
+
+```mermaid
+flowchart TD
+    A["Score both routes and sizes<br/>Current state + available pending scenarios"]
+    A --> B{"Profit and unwind limits pass?"}
+    B -->|No| N["No trade"]
+    B -->|Yes| C["Simulate Binance fill from fresh depth"]
+    C -->|Zero fill| N
+    C -->|Full or partial fill| D["Record Binance leg and open ETH exposure"]
+    D --> E["Reprice exact filled size<br/>Set DEX price limit and builder payment ceiling"]
+    E -->|Within limits| F{"Next Ethereum block"}
+    E -->|Outside limits| U["Simulate Binance unwind"]
+    F -->|Early or late with valid quote| H["Record Uniswap leg and settled P&L"]
+    F -->|Miss, timeout, or quote outside limits| U
+    U -->|Fully unwound| H2["Record unwind P&L"]
+    U -->|Partial or zero unwind| J["Keep residual exposure open"]
+    J -->|Fresh depth while running| U
+```
+
+When `pending` runs against the same SQLite database, paper scoring can incorporate recent provider-visible direct pool swaps before rejecting a weak current spread. The model prices each eligible transaction separately, keeps a no-inclusion case, and applies the configured `pending_weight` to the mean scenario P&L. This is a sensitivity weight. Its default of 0.25 represents a research assumption. Set it to zero for a current-state-only comparison.
+
+After the Binance fill, the program recalculates the bid ceiling and Uniswap price limit from the **filled** quantity and price. The ceiling is modeled pre-bid profit minus the required profit. The configured builder payment is an **additional** cost beyond the gas model's priority fee. It is charged only on a simulated successful DEX leg. Price-limit failures are treated as no DEX fill. The unwind stress check is a pre-entry estimate. Actual simulated unwind losses can exceed it if the Binance book moves.
+
+Set `[paper].placement` to `early`, `late`, or `miss` to test execution assumptions. Early prices the fixed size at the target block's **parent** state. Late uses the target block's **closing** state as a proxy for later placement. Miss leaves the Binance position to unwind. These are counterfactual cases. The program uses observed blocks and read-only quotes. The model has no inclusion probability or within-block replay. One position stays active per session. A partial unwind realizes P&L only for the portion closed and leaves the remainder open. On shutdown, any remaining exposure is recorded under that session ID. A new session starts with the configured paper inventory.
+
+`--iterations` limits paper-loop cycles, including block waits. `--max-trades` counts completed two-venue fills. For a session's unwind P&L and open exposure, inspect the `paper_cex_attempts` rows or the emitted session events. The `summary` command reports saved attempts, fills, completed unwinds, and attempts with exposure still open.
 
 ## Analysis notebooks
 
@@ -138,7 +169,7 @@ jupyter lab
 
 ## Latency limitations and required expansion
 
-The immediate recheck now measures the time required to refresh both markets and reprice the fixed selected quantity after a positive decision. Separately, configured delayed signals are repriced at the first later monitor observation after each requested delay. With one-second polling, those delayed horizons still have observation-level timing error and can be measured late. Neither result proves that both legs could have been submitted and filled at the quoted prices.
+The monitor's immediate recheck measures the time required to refresh both markets and reprice a fixed trade after a positive decision. In paper mode, the Binance entry is marked first and the Uniswap leg waits for the target block. Configured delayed signals are separately repriced on later market observations. These measurements remain sensitive to polling, quote latency, and the time gap between the snapshots and when each leg would execute.
 
 **A substantial latency expansion is still necessary before the paper results can be treated as execution-realistic.** At minimum, future work should add:
 
@@ -207,7 +238,7 @@ src/
     pending.py          collection, decoding and conditional simulation
     mev.py              ordering scenarios + mined outcome tracking
     storage.py          SQLite research schema
-    paper.py            optional hypothetical inventory ledger
+    paper.py            Binance-first fills, block outcomes and unwind ledger
 tests/                  offline deterministic tests
 notebooks/              detailed reproducible research analyses
 ```

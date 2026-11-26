@@ -59,6 +59,15 @@ max_market_age_seconds = 20
 latency_delays_ms = [1000, 5000, 12000]
 immediate_recheck_enabled = true
 
+[paper]
+# early = parent state, late = end of target block, miss = unwind on Binance.
+placement = "late"
+builder_bid_usdc = "0"
+max_unwind_loss_usdc = "10"
+unwind_stress_bps = "5"
+pending_weight = "0.25"
+block_timeout_seconds = 36
+
 [pending]
 enabled = false
 router_addresses = [

@@ -125,6 +125,42 @@ CREATE TABLE IF NOT EXISTS paper_trades (
   cumulative_pnl_usdc TEXT NOT NULL,
   inventory_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS paper_block_attempts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  discovery_observation_id INTEGER NOT NULL REFERENCES observations(id),
+  submitted_at TEXT NOT NULL,
+  submission_block INTEGER NOT NULL,
+  direction TEXT NOT NULL,
+  quantity_eth TEXT NOT NULL,
+  discovery_profit_usdc TEXT NOT NULL,
+  recheck_profit_usdc TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'waiting',
+  evaluation_observation_id INTEGER REFERENCES observations(id),
+  evaluated_at TEXT,
+  evaluated_block INTEGER,
+  elapsed_ms INTEGER,
+  repriced_profit_usdc TEXT,
+  reason TEXT,
+  paper_trade_id INTEGER REFERENCES paper_trades(id)
+);
+CREATE TABLE IF NOT EXISTS paper_cex_attempts (
+  attempt_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  discovery_observation_id INTEGER NOT NULL REFERENCES observations(id),
+  status TEXT NOT NULL,
+  direction TEXT NOT NULL,
+  opened_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  target_block INTEGER,
+  open_eth TEXT NOT NULL,
+  pnl_usdc TEXT NOT NULL,
+  cumulative_pnl_usdc TEXT NOT NULL,
+  details_json TEXT NOT NULL,
+  inventory_json TEXT NOT NULL,
+  paper_trade_id INTEGER REFERENCES paper_trades(id)
+);
+CREATE INDEX IF NOT EXISTS idx_paper_cex_session ON paper_cex_attempts(session_id, opened_at);
 CREATE TABLE IF NOT EXISTS pending_transactions (
   tx_hash TEXT PRIMARY KEY,
   observed_at TEXT NOT NULL,
@@ -332,18 +368,74 @@ class ResearchStore:
     def record_paper_trade(self, session_id: str, observation_id: int,
                            candidate: Candidate, cumulative_pnl: Decimal,
                            inventory: Dict[str, Any]) -> int:
+        with self.connection:
+            return self._insert_paper_trade(
+                session_id, observation_id, candidate.direction.value, candidate.quantity_eth,
+                candidate.net_profit_usdc, cumulative_pnl, inventory, datetime.now(timezone.utc),
+            )
+
+    def _insert_paper_trade(self, session_id: str, observation_id: int,
+                            direction: str, quantity: Decimal, profit: Decimal,
+                            cumulative_pnl: Decimal, inventory: Dict[str, Any],
+                            executed_at: datetime) -> int:
         cursor = self.connection.execute(
             """INSERT INTO paper_trades (
               session_id, observation_id, executed_at, direction, quantity_eth,
               estimated_profit_usdc, cumulative_pnl_usdc, inventory_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (session_id, observation_id, datetime.now(timezone.utc).isoformat(),
-             candidate.direction.value, str(candidate.quantity_eth),
-             str(candidate.net_profit_usdc), str(cumulative_pnl),
+            (session_id, observation_id, executed_at.isoformat(),
+             direction, str(quantity), str(profit), str(cumulative_pnl),
              json.dumps(inventory, default=_json_default)),
         )
-        self.connection.commit()
         return int(cursor.lastrowid)
+
+    def save_cex_first_attempt(self, session_id: str, attempt: Dict[str, Any],
+                               cumulative_pnl: Decimal, inventory: Dict[str, Any],
+                               updated_at: datetime) -> Optional[int]:
+        attempt_id = attempt["attempt_id"]
+        status = attempt["status"]
+        entry = attempt["entry"]
+        with self.connection:
+            previous = self.connection.execute(
+                "SELECT paper_trade_id FROM paper_cex_attempts WHERE attempt_id=?", (attempt_id,),
+            ).fetchone()
+            trade_id = previous["paper_trade_id"] if previous else None
+            if status in ("filled_early", "filled_late") and trade_id is None:
+                trade_id = self._insert_paper_trade(
+                    session_id, attempt["observation_id"], attempt["direction"].value,
+                    entry["quantity_eth"], attempt["pnl_usdc"], cumulative_pnl, inventory, updated_at,
+                )
+            self.connection.execute(
+                """INSERT INTO paper_cex_attempts (
+                   attempt_id, session_id, discovery_observation_id, status, direction,
+                   opened_at, updated_at, target_block, open_eth, pnl_usdc, cumulative_pnl_usdc,
+                   details_json, inventory_json, paper_trade_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(attempt_id) DO UPDATE SET
+                   status=excluded.status, updated_at=excluded.updated_at,
+                   target_block=excluded.target_block, open_eth=excluded.open_eth,
+                   pnl_usdc=excluded.pnl_usdc, cumulative_pnl_usdc=excluded.cumulative_pnl_usdc,
+                   details_json=excluded.details_json, inventory_json=excluded.inventory_json,
+                   paper_trade_id=excluded.paper_trade_id""",
+                (attempt_id, session_id, attempt["observation_id"], status, attempt["direction"].value,
+                 entry["at"].isoformat(), updated_at.isoformat(), attempt["target_block"],
+                 str(attempt["open_eth"]), str(attempt["pnl_usdc"]), str(cumulative_pnl),
+                 json.dumps(attempt, default=_json_default),
+                 json.dumps(inventory, default=_json_default), trade_id),
+            )
+        return trade_id
+
+    def recent_pending_transactions(self, since: datetime, as_of: datetime,
+                                    limit: int) -> List[Dict[str, Any]]:
+        rows = self.connection.execute(
+            """SELECT tx.raw_json FROM pending_transactions AS tx
+               JOIN pending_outcomes AS outcome ON outcome.tx_hash=tx.tx_hash
+               WHERE tx.decoded=1 AND outcome.status='pending'
+                 AND outcome.first_seen_at > ? AND tx.observed_at <= ?
+               ORDER BY outcome.first_seen_at DESC, tx.tx_hash LIMIT ?""",
+            (since.isoformat(), as_of.isoformat(), limit),
+        )
+        return [json.loads(row["raw_json"]) for row in rows]
 
     def record_pending(self, tx: Dict[str, Any], swaps: List[PendingSwap], error: Optional[str] = None) -> None:
         tx_hash = tx.get("hash", "")
@@ -518,6 +610,17 @@ class ResearchStore:
             "profitable_observations": scalar("SELECT COUNT(DISTINCT observation_id) FROM candidates WHERE selected=1"),
             "paper_signals": scalar("SELECT COUNT(*) FROM paper_signals"),
             "paper_trades": scalar("SELECT COUNT(*) FROM paper_trades"),
+            "paper_block_attempts": scalar("SELECT COUNT(*) FROM paper_block_attempts"),
+            "paper_block_fills": scalar("SELECT COUNT(*) FROM paper_block_attempts WHERE status='filled'"),
+            "paper_cex_attempts": scalar("SELECT COUNT(*) FROM paper_cex_attempts"),
+            "paper_cex_fills": scalar(
+                "SELECT COUNT(*) FROM paper_cex_attempts WHERE status IN ('filled_early', 'filled_late')"
+            ),
+            "paper_cex_unwound": scalar("SELECT COUNT(*) FROM paper_cex_attempts WHERE status='unwound'"),
+            "paper_cex_open_exposures": scalar(
+                "SELECT COUNT(*) FROM paper_cex_attempts WHERE status IN "
+                "('binance_filled', 'waiting_for_block', 'unwinding', 'open_at_shutdown')"
+            ),
             "latency_evaluations": scalar("SELECT COUNT(*) FROM latency_evaluations"),
             "execution_rechecks": scalar("SELECT COUNT(*) FROM execution_rechecks"),
             "profitable_execution_rechecks": scalar(

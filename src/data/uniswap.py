@@ -69,7 +69,10 @@ class UniswapV3ReadOnlyClient:
         self.token1 = Web3.to_checksum_address(config.token1_address)
 
     def current_block(self) -> int:
-        return max(0, self.w3.eth.block_number - self.ethereum.confirmation_blocks)
+        return max(0, self.latest_block() - self.ethereum.confirmation_blocks)
+
+    def latest_block(self) -> int:
+        return self.w3.eth.block_number
 
     def get_pool_state(self, block_number: Optional[int] = None) -> PoolState:
         block = self.current_block() if block_number is None else block_number

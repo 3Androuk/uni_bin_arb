@@ -3,10 +3,10 @@ import asyncio
 import json
 import logging
 import shutil
-from dataclasses import asdict
-from decimal import Decimal
+import sqlite3
+import time
+from dataclasses import asdict, replace
 from pathlib import Path
-from uuid import uuid4
 
 from .config import load_config
 from ..data.binance import BinanceReadOnlyClient
@@ -16,7 +16,7 @@ from .monitor import MarketMonitor
 from .mev import MinedBlockOutcomeTracker, PendingOrderingAnalyzer
 from ..arb.optimizer import BidirectionalOptimizer, build_quantity_grid
 from .pending import AlchemyPendingCollector, PendingScenarioSimulator, PendingTransactionDecoder
-from .paper import PaperPortfolio
+from .paper import BinanceFirstPaperSession
 from .storage import ResearchStore
 
 
@@ -91,56 +91,60 @@ def cmd_monitor(args):
 
 
 def cmd_paper(args):
+    if args.iterations is not None and args.iterations < 1:
+        raise ValueError("--iterations must be positive")
+    if args.max_trades is not None and args.max_trades < 1:
+        raise ValueError("--max-trades must be positive")
+
     config, binance, uniswap, gas, optimizer, store = _runtime(args.config)
-    portfolio = PaperPortfolio(config.inventory)
-    optimizer.inventory = portfolio.inventory
-    session_id = uuid4().hex
-    trades = 0
-    print(json.dumps({
-        "event": "paper_session_started",
-        "session_id": session_id,
-        "inventory": asdict(portfolio.inventory),
-    }, default=str, indent=2))
-    try:
-        monitor = MarketMonitor(config, binance, uniswap, optimizer, store)
-        for sample in monitor.run(args.iterations):
-            _print_sample(sample)
-            observation_id, _pool, _book, result, stale, recheck = sample
-            if stale or not result.should_trade or recheck is None:
-                continue
-            execution_candidate = recheck.candidate
-            if recheck.stale or execution_candidate is None or not execution_candidate.feasible:
-                continue
-            portfolio.apply(execution_candidate)
-            inventory = asdict(portfolio.inventory)
-            trade_id = store.record_paper_trade(
-                session_id, observation_id, execution_candidate,
-                portfolio.realized_pnl_usdc, inventory,
-            )
-            trades += 1
-            print(json.dumps({
-                "event": "paper_fill",
-                "paper_trade_id": trade_id,
-                "session_id": session_id,
-                "direction": execution_candidate.direction.value,
-                "quantity_eth": str(execution_candidate.quantity_eth),
-                "discovery_profit_usdc": str(result.best.net_profit_usdc),
-                "execution_recheck_profit_usdc": str(execution_candidate.net_profit_usdc),
-                "execution_recheck_latency_ms": recheck.latency_ms,
-                "cumulative_pnl_usdc": str(portfolio.realized_pnl_usdc),
-                "inventory": inventory,
-            }, default=str, indent=2))
-            if args.max_trades is not None and trades >= args.max_trades:
-                break
-    finally:
-        print(json.dumps({
-            "event": "paper_session_ended",
-            "session_id": session_id,
-            "paper_trades": trades,
-            "cumulative_pnl_usdc": str(portfolio.realized_pnl_usdc),
-            "inventory": asdict(portfolio.inventory),
-        }, default=str, indent=2))
+    if not -20_000 < config.strategy.rebalancing_bps < 20_000:
         store.close()
+        raise ValueError("paper price limits require rebalancing_bps between -20000 and 20000")
+    inventory = replace(config.inventory)
+    optimizer.inventory = inventory
+
+    def emit(event):
+        print(json.dumps(event, default=str, indent=2))
+
+    session = BinanceFirstPaperSession(config, binance, uniswap, gas, inventory, store, emit)
+    monitor = MarketMonitor(config, binance, uniswap, optimizer, store)
+    emit({
+        "event": "paper_session_started", "session_id": session.session_id,
+        "placement": config.paper.placement, "inventory": asdict(inventory),
+    })
+    count = 0
+    try:
+        while args.iterations is None or count < args.iterations:
+            started = time.monotonic()
+            try:
+                if session.attempt is None:
+                    sample = monitor.sample_once(immediate_recheck=False)
+                    _print_sample(sample)
+                    session.consider(sample)
+                else:
+                    session.advance()
+            except sqlite3.Error:
+                raise
+            except Exception:
+                logging.getLogger(__name__).exception("paper cycle failed")
+            count += 1
+            if args.max_trades is not None and session.trades >= args.max_trades:
+                break
+            remaining = config.monitor.poll_interval_seconds - (time.monotonic() - started)
+            if remaining > 0 and (args.iterations is None or count < args.iterations):
+                time.sleep(remaining)
+    finally:
+        try:
+            session.close()
+            emit({
+                "event": "paper_session_ended", "session_id": session.session_id,
+                "paper_trades": session.trades,
+                "cumulative_pnl_usdc": session.realized_pnl_usdc,
+                "open_eth": session.attempt.open_eth if session.attempt else 0,
+                "inventory": asdict(inventory),
+            })
+        finally:
+            store.close()
 
 
 def cmd_summary(args):
@@ -225,7 +229,7 @@ def build_parser():
     monitor = sub.add_parser("monitor", help="run the persistent polling monitor")
     monitor.add_argument("--iterations", type=int, default=None)
     monitor.set_defaults(handler=cmd_monitor)
-    paper = sub.add_parser("paper", help="run simulated fills with a paper inventory ledger")
+    paper = sub.add_parser("paper", help="simulate a Binance fill and a next-block Uniswap hedge")
     paper.add_argument("--iterations", type=int, default=None)
     paper.add_argument("--max-trades", type=int, default=None)
     paper.set_defaults(handler=cmd_paper)
