@@ -152,13 +152,11 @@ Set `[paper].placement` to `early`, `late`, or `miss` to test execution assumpti
 
 `--iterations` limits paper-loop cycles, including block waits. `--max-trades` counts completed two-venue fills. For a session's unwind P&L and open exposure, inspect the `paper_cex_attempts` rows or the emitted session events. The `summary` command reports saved attempts, fills, completed unwinds, and attempts with exposure still open.
 
-## Analysis notebooks
+## Paper analysis notebook
 
-The notebooks locate the repository and open SQLite in read-only mode, so they work when Jupyter is launched from either the repository root or `notebooks/`. Set `ARB_DB_PATH` to analyse a different database.
+[Binance-first paper analysis](notebooks/binance_first_paper_analysis.ipynb) reads the `paper_cex_attempts` ledger. It shows Uniswap fills, unwind costs, realized P&L, and open ETH exposure by session and assumed placement. It also compares early and late price marks for the same Binance fill size. The fill share uses attempts with a simulated Binance fill as its denominator.
 
-- `01_profitability_analysis.ipynb` covers data quality, CEX–DEX basis, optimal size, opportunity frequency, itemized costs, break-even price differences and paper-session P&L.
-- `02_latency_survival.ipynb` compares requested with actual delay, estimates survival/profit decay and attributes changes separately to the Binance and Uniswap legs.
-- `03_pending_scenarios.ipynb` reports the collection/decoding funnel, scenario validity, conditional candidates and recorded limitations. When no pending data exists, it still runs a labelled DEX-shock sensitivity experiment against stored market observations; that experiment is diagnostic, not a mempool forecast.
+The notebook opens SQLite in read-only mode and works from either the repository root or `notebooks/`. It defaults to `data/observations.sqlite3`. Set `ARB_DB_PATH` before launching Jupyter if you configured a different database path.
 
 Start Jupyter with:
 
@@ -240,7 +238,7 @@ src/
     storage.py          SQLite research schema
     paper.py            Binance-first fills, block outcomes and unwind ledger
 tests/                  offline deterministic tests
-notebooks/              detailed reproducible research analyses
+notebooks/              Binance-first paper ledger analysis
 ```
 
 ## Safety
